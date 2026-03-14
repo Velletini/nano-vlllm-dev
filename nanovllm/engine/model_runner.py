@@ -23,10 +23,12 @@ class ModelRunner:
         self.config = config
         hf_config = config.hf_config
         self.block_size = config.kvcache_block_size
-        self.enforce_eager = config.enforce_eager  # use eager mode instead of cudagraphs
+        self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+
+        self.pending_gpu_tokens: dict[int, torch.Tensor] = {}
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -52,7 +54,7 @@ class ModelRunner:
         self.vocab_size = self.tokenizer.vocab_size
 
         self.warmup_model()
-        self.allocate_kv_cache()  # allocate kv cache for self.model
+        self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
             if self.speculative_decoding:
@@ -91,7 +93,7 @@ class ModelRunner:
             if method_name == "exit":
                 break
 
-    def read_shm(self):  # for rank > 0
+    def read_shm(self):
         assert self.world_size > 1 and self.rank
         self.event.wait()
         n = int.from_bytes(self.shm.buf[0:4], "little")
@@ -99,7 +101,7 @@ class ModelRunner:
         self.event.clear()
         return method_name, args
 
-    def write_shm(self, method_name, *args):  # for rank = 0
+    def write_shm(self, method_name, *args):
         assert self.world_size > 1 and not self.rank
         data = pickle.dumps([method_name, *args])
         n = len(data)
@@ -131,7 +133,6 @@ class ModelRunner:
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
 
-        # Total bytes available for KV cache allocation (respecting utilization)
         available_bytes = int(total * config.gpu_memory_utilization - used - peak + current)
 
         target_split = 1.0
@@ -140,13 +141,10 @@ class ModelRunner:
             split_ratio = (hf_config.num_hidden_layers * hf_config.num_key_value_heads * hf_config.head_dim * hf_config.torch_dtype.itemsize) / (sconf.num_hidden_layers * sconf.num_key_value_heads * sconf.head_dim * sconf.torch_dtype.itemsize)
             target_split = split_ratio / (1 + split_ratio)
             assert target_split >= 0.5 and target_split < 1.0
-            print('target_split: ', target_split)
 
-        # Split between main and speculative models
         main_budget = int(available_bytes * target_split)
         spec_budget = available_bytes - main_budget
 
-        # Main model KV cache
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * hf_config.head_dim * hf_config.torch_dtype.itemsize
         config.num_kvcache_blocks = main_budget // block_bytes
@@ -169,7 +167,6 @@ class ModelRunner:
 
         config.num_draft_kvcache_blocks = 0
         self.draft_kv_cache = None
-        # Speculative model KV cache, if present
         if self.speculative_decoding and spec_budget > 0:
             s_num_kv_heads = sconf.num_key_value_heads // self.world_size
             s_block_bytes = 2 * sconf.num_hidden_layers * self.block_size * s_num_kv_heads * sconf.head_dim * sconf.torch_dtype.itemsize
@@ -219,8 +216,7 @@ class ModelRunner:
                 num_processed_tokens = seq.num_processed_tokens
                 block_table = seq.block_table
             seqlen = len(seq)
-            # Handle chunked prefill: only process specified number of tokens
-            if num_tokens_to_process is not None:  # Chunked prefill or Speculative verify or generate draft tokens
+            if num_tokens_to_process is not None:
                 input_ids.extend(seq[num_processed_tokens: num_processed_tokens + num_tokens_to_process])
                 positions.extend(list(range(num_processed_tokens, num_processed_tokens + num_tokens_to_process)))
                 seqlen_q = num_tokens_to_process
@@ -245,11 +241,11 @@ class ModelRunner:
                         else:
                             end = start + seq.last_block_num_tokens
                         slot_mapping.extend(list(range(start, end)))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)  # cumulative sequence lengths
+            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
             max_seqlen_q = max(seqlen_q, max_seqlen_q)
             max_seqlen_k = max(seqlen_k, max_seqlen_k)
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -259,21 +255,33 @@ class ModelRunner:
         set_context(False, self.num_speculative_tokens, True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
-    def prepare_decode(self, seqs: list[Sequence], is_draft: bool = False):
-        input_ids = []
+    def prepare_decode(self, seqs: list[Sequence]):
         positions = []
         slot_mapping = []
         context_lens = []
-        for seq in seqs:
+
+        device = self.model.lm_head.weight.device
+        input_ids = torch.empty((len(seqs),), dtype=torch.int64, device=device)
+
+        for i, seq in enumerate(seqs):
             if seq.is_draft:
                 block_table = seq.draft_block_table
             else:
                 block_table = seq.block_table
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+
+            effective_len = seq.num_tokens_effective
+            if seq.num_placeholder_tokens > 0:
+                if not hasattr(self, 'pending_gpu_tokens') or seq.seq_id not in self.pending_gpu_tokens:
+                    raise RuntimeError(f"Missing pending GPU token for seq_id={seq.seq_id} in async scheduling.")
+                input_ids[i] = self.pending_gpu_tokens[seq.seq_id]
+            else:
+                input_ids[i] = seq.last_token
+
+            positions.append(effective_len - 1)
+            context_lens.append(effective_len)
+            last_block_num_tokens = seq.last_block_num_tokens_effective
+            slot_mapping.append(block_table[-1] * self.block_size + last_block_num_tokens - 1)
+
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -282,7 +290,6 @@ class ModelRunner:
         return input_ids, positions
 
     def prepare_verify_decode(self, seqs: list[Sequence]):
-        # Build (B*(K+1)) tokens for decode verify: last normal token + K draft tokens per seq
         input_ids: list[int] = []
         positions: list[int] = []
         slot_mapping: list[int] = []
@@ -372,7 +379,7 @@ class ModelRunner:
             graph.replay()
             return self.speculative_model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int] | torch.Tensor:
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         if not is_prefill and self.speculative_decoding and self.rank == 0:
             return self.run_speculative_decode(seqs, temperatures)
@@ -380,8 +387,21 @@ class ModelRunner:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         logits = self.run_model(input_ids, positions, is_prefill)
         self.vocab_size = logits.size(-1)
-        token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None
+        
+        bs = logits.size(0)
+        if self.rank == 0:
+            token_ids = self.sampler(logits, temperatures)
+        else:
+            # Placeholder for worker ranks to broadcast
+            token_ids = torch.empty((bs,), dtype=torch.int64, device="cuda")
+            
+        if self.world_size > 1:
+            dist.broadcast(token_ids, src=0)
+
+        # Cache tokens on GPU for the next decode step, completely avoiding CPU serialization
+        self.pending_gpu_tokens = {seq.seq_id: token_ids[i] for i, seq in enumerate(seqs)}
         reset_context()
+        
         return token_ids
 
     def run_speculative_decode(self, seqs: list[Sequence], temperatures: torch.Tensor) -> list[int]:
@@ -421,8 +441,8 @@ class ModelRunner:
 
             next_tokens, probs = self.sampler(last_logits, temps, return_probs=True)
 
-            draft_tokens[:, t] = next_tokens  # (B,)
-            draft_probs[:, t] = probs  # (B, V)
+            draft_tokens[:, t] = next_tokens
+            draft_probs[:, t] = probs
 
             for i, seq in enumerate(seqs):
                 token = int(next_tokens[i].item())
@@ -449,33 +469,32 @@ class ModelRunner:
         logits = self.run_model(input_ids, positions, False)
         temps_reshaped = temps.repeat_interleave(self.num_speculative_tokens + 1)
         probs = self.sampler.compute_temperature_scaled_probs(logits, temps_reshaped)
-        probs = probs.reshape(len(seqs), -1, probs.size(-1))  # (B, K + 1, V)
-        target_probs = probs[:, :self.num_speculative_tokens, :]  # (B, K, V)
+        probs = probs.reshape(len(seqs), -1, probs.size(-1))
+        target_probs = probs[:, :self.num_speculative_tokens, :]
 
-        # verify draft tokens
-        indices = draft_tokens.unsqueeze(-1)  # (B, K, 1)
-        draft_token_probs_from_draft = torch.gather(draft_probs, 2, indices).squeeze(-1)  # (B, K)
+        indices = draft_tokens.unsqueeze(-1)
+        draft_token_probs_from_draft = torch.gather(draft_probs, 2, indices).squeeze(-1)
         draft_token_probs_from_target = torch.gather(target_probs, 2, indices).squeeze(-1)
         accept_ratio = torch.exp(torch.log(draft_token_probs_from_target) - torch.log(draft_token_probs_from_draft))
         accept_probs = torch.min(torch.ones_like(accept_ratio), accept_ratio)
 
-        accepted = (torch.rand_like(accept_probs) < accept_probs)  # (B, K)
-        valid_tokens_mask = torch.cumprod(accepted, dim=1).bool()  # (B, K)
-        num_accepted = valid_tokens_mask.sum(dim=1)  # (B,)
+        accepted = (torch.rand_like(accept_probs) < accept_probs)
+        valid_tokens_mask = torch.cumprod(accepted, dim=1).bool()
+        num_accepted = valid_tokens_mask.sum(dim=1)
 
         if (num_accepted < self.num_speculative_tokens).any():
-            rejection_positions = torch.clamp(num_accepted, max=self.num_speculative_tokens - 1)  # (B,)
+            rejection_positions = torch.clamp(num_accepted, max=self.num_speculative_tokens - 1)
 
-            batch_indices = torch.arange(len(seqs), device=rejection_positions.device)  # (B,)
-            target_dist_at_rejection = target_probs[batch_indices, rejection_positions]  # (B, V)
-            draft_dist_at_rejection = draft_probs[batch_indices, rejection_positions]  # (B, V)
+            batch_indices = torch.arange(len(seqs), device=rejection_positions.device)
+            target_dist_at_rejection = target_probs[batch_indices, rejection_positions]
+            draft_dist_at_rejection = draft_probs[batch_indices, rejection_positions]
 
-            adjusted_probs = torch.clamp(target_dist_at_rejection - draft_dist_at_rejection, min=0)  # (B, V)
+            adjusted_probs = torch.clamp(target_dist_at_rejection - draft_dist_at_rejection, min=0)
             norm_sum = adjusted_probs.sum(dim=-1, keepdim=True)
             adjusted_probs = adjusted_probs / torch.clamp(norm_sum, min=1e-8)
 
-            all_accepted_mask = (num_accepted == self.num_speculative_tokens)  # (B,)
-            last_probs = probs[:, -1, :]  # (B, V)
+            all_accepted_mask = (num_accepted == self.num_speculative_tokens)
+            last_probs = probs[:, -1, :]
             final_next_probs = torch.where(all_accepted_mask.unsqueeze(-1), last_probs, adjusted_probs)
         else:
             final_next_probs = probs[:, -1, :]
@@ -509,9 +528,9 @@ class ModelRunner:
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(False, self.num_speculative_tokens, False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
+            outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
             with torch.cuda.graph(graph, self.graph_pool):
-                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # capture
+                outputs[:bs] = self.model(input_ids[:bs], positions[:bs])
             if self.graph_pool is None:
                 self.graph_pool = graph.pool()
             self.graphs[bs] = graph
@@ -546,9 +565,9 @@ class ModelRunner:
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
             set_context(False, self.num_speculative_tokens, False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
-            outputs[:bs] = self.speculative_model(input_ids[:bs], positions[:bs])    # warmup
+            outputs[:bs] = self.speculative_model(input_ids[:bs], positions[:bs])
             with torch.cuda.graph(graph, self.speculative_graph_pool):
-                outputs[:bs] = self.speculative_model(input_ids[:bs], positions[:bs])    # capture
+                outputs[:bs] = self.speculative_model(input_ids[:bs], positions[:bs])
             if self.speculative_graph_pool is None:
                 self.speculative_graph_pool = graph.pool()
             self.speculative_graphs[bs] = graph
@@ -566,7 +585,6 @@ class ModelRunner:
 
     @torch.inference_mode()
     def capture_verify_cudagraph(self):
-        # Capture graphs for target model in speculative verify decode path (K+1 tokens per seq)
         config = self.config
         hf_config = config.hf_config
         max_B = min(self.config.max_num_seqs, 512)
@@ -589,9 +607,9 @@ class ModelRunner:
             n = B * K1
             set_context(True, self.num_speculative_tokens, False,
                         slot_mapping=slot_mapping[:n], context_lens=context_lens[:B], block_tables=block_tables[:B])
-            outputs[:n] = self.model(input_ids[:n], positions[:n])  # warmup
+            outputs[:n] = self.model(input_ids[:n], positions[:n])
             with torch.cuda.graph(graph, self.verify_graph_pool):
-                outputs[:n] = self.model(input_ids[:n], positions[:n])  # capture
+                outputs[:n] = self.model(input_ids[:n], positions[:n])
             if self.verify_graph_pool is None:
                 self.verify_graph_pool = graph.pool()
             self.verify_graphs[B] = graph

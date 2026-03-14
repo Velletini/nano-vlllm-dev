@@ -19,6 +19,7 @@ class Config:
     enable_chunked_prefill: bool = False
     speculative_model: str | None = None
     num_speculative_tokens: int = 0
+    use_async_scheduling: bool = True
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -27,3 +28,11 @@ class Config:
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         assert self.max_num_batched_tokens >= self.max_model_len
+        # Async scheduling is not compatible with speculative decoding or TP > 1 in this codebase.
+        if self.speculative_model and self.num_speculative_tokens > 0:
+            if self.use_async_scheduling:
+                print("Async scheduling is disabled because speculative decoding is enabled.")
+            self.use_async_scheduling = False
+        if self.tensor_parallel_size > 1 and self.use_async_scheduling:
+            print("Async scheduling is disabled when tensor_parallel_size > 1.")
+            self.use_async_scheduling = False

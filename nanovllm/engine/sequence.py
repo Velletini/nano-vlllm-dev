@@ -25,16 +25,17 @@ class Sequence:
         self.num_cached_tokens = 0
         self.num_processed_tokens = 0
         self.num_tokens_to_process = None
+        self.num_placeholder_tokens = 0
         self.block_table = []
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
 
         # Speculative decoding fields
-        self.is_speculative = False  # Whether this sequence is doing verify step of speculative decoding
+        self.is_speculative = False
         self.pending_accepted_tokens = []
 
-        self.is_draft = False  # Whether this sequence is doing propose step by draft model
+        self.is_draft = False
         self.draft_block_table = []
         self.draft_num_processed_tokens = 0
         self.draft_num_tokens_to_process = 0
@@ -77,6 +78,18 @@ class Sequence:
     def last_block_num_tokens(self):
         return self.num_tokens - (self.num_blocks - 1) * self.block_size
 
+    @property
+    def num_tokens_effective(self):
+        return self.num_tokens + self.num_placeholder_tokens
+
+    @property
+    def num_blocks_effective(self):
+        return (self.num_tokens_effective + self.block_size - 1) // self.block_size
+
+    @property
+    def last_block_num_tokens_effective(self):
+        return self.num_tokens_effective - (self.num_blocks_effective - 1) * self.block_size
+
     def block(self, i):
         assert 0 <= i < self.num_blocks
         return self.token_ids[i*self.block_size: (i+1)*self.block_size]
@@ -85,6 +98,26 @@ class Sequence:
         self.token_ids.append(token_id)
         self.last_token = token_id
         self.num_tokens += 1
+
+    def append_placeholder_tokens(self, n: int = 1):
+        if n <= 0:
+            return
+        self.num_placeholder_tokens += n
+
+    def clear_placeholder_tokens(self):
+        self.num_placeholder_tokens = 0
+
+    def replace_placeholder_tokens(self, new_token_ids: list[int]):
+        if not new_token_ids:
+            return
+        if self.num_placeholder_tokens >= len(new_token_ids):
+            self.num_placeholder_tokens -= len(new_token_ids)
+        else:
+            self.num_placeholder_tokens = 0
+            
+        self.token_ids.extend(new_token_ids)
+        self.last_token = new_token_ids[-1]
+        self.num_tokens += len(new_token_ids)
 
     def pop_last_n_tokens(self, n: int):
         if n <= 0:
@@ -96,12 +129,29 @@ class Sequence:
         self.last_token = self.token_ids[-1]
 
     def __getstate__(self):
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table, self.num_processed_tokens, self.num_tokens_to_process,
-                self.token_ids if self.num_completion_tokens == 0 else self.last_token)
+        return (
+            self.num_tokens,
+            self.num_prompt_tokens,
+            self.num_cached_tokens,
+            self.block_table,
+            self.num_processed_tokens,
+            self.num_tokens_to_process,
+            self.num_placeholder_tokens,
+            self.token_ids if self.num_completion_tokens == 0 else self.last_token,
+        )
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table, self.num_processed_tokens, self.num_tokens_to_process = state[:-1]
+        (
+            self.num_tokens,
+            self.num_prompt_tokens,
+            self.num_cached_tokens,
+            self.block_table,
+            self.num_processed_tokens,
+            self.num_tokens_to_process,
+            self.num_placeholder_tokens,
+        ) = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]
+            self.last_token = self.token_ids[-1] if self.token_ids else -1
         else:
             self.last_token = state[-1]

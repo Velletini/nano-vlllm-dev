@@ -153,22 +153,24 @@ class BlockManager:
                     self._deallocate_draft_block(block_id)
             seq.draft_block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
+    def can_append(self, seq: Sequence, extra_tokens: int = 1) -> bool:
         if self.speculative_decoding:
             target_len = len(seq) + self.num_speculative_tokens
             needed_blocks = (target_len + self.block_size - 1) // self.block_size
             required_blocks = max(0, needed_blocks - len(seq.block_table))
             return len(self.free_block_ids) >= required_blocks and len(self.free_draft_block_ids) >= required_blocks
         else:
-            required_blocks = 1 if (len(seq) % self.block_size == 1) else 0
+            target_len = seq.num_tokens_effective + extra_tokens
+            needed_blocks = (target_len + self.block_size - 1) // self.block_size
+            required_blocks = max(0, needed_blocks - len(seq.block_table))
             return len(self.free_block_ids) >= required_blocks
 
-    def may_append(self, seq: Sequence):
+    def may_append(self, seq: Sequence, extra_tokens: int = 1):
         block_table = seq.block_table
         draft_block_table = seq.draft_block_table
-        last_block = self.blocks[block_table[-1]]
 
         if self.speculative_decoding:
+            last_block = self.blocks[block_table[-1]]
             need_new_block = (len(seq) + self.num_speculative_tokens > len(block_table) * self.block_size)
             if need_new_block:
                 if last_block.hash == -1:
@@ -193,17 +195,45 @@ class BlockManager:
             else:
                 assert last_block.hash == -1
         else:
-            if len(seq) % self.block_size == 1:  # a new block needs to be allocated
-                assert last_block.hash != -1
+            target_len = seq.num_tokens_effective + extra_tokens
+            needed_blocks = (target_len + self.block_size - 1) // self.block_size
+            current_blocks = len(block_table)
+
+            # 只有当实际需要的块数大于当前 block_table 分配数时才增加新块
+            while current_blocks < needed_blocks:
                 block_id = self.free_block_ids[0]
                 self._allocate_block(block_id)
                 block_table.append(block_id)
-            elif len(seq) % self.block_size == 0:  # the last block gets finalized with a hash
-                assert last_block.hash == -1
-                token_ids = seq.block(seq.num_blocks - 1)
-                prefix = self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
-                h = self.compute_hash(token_ids, prefix)
-                last_block.update(h, token_ids)
-                self.hash_to_block_id[h] = last_block.block_id
-            else:
-                assert last_block.hash == -1
+                current_blocks += 1
+            
+            if block_table:
+                # 严格确保当前正写入的最新块尚未被哈希固化
+                assert self.blocks[block_table[-1]].hash == -1
+
+    def finalize_block_if_full(self, seq: Sequence):
+        if self.speculative_decoding:
+            return
+        if seq.num_tokens == 0 or not seq.block_table:
+            return
+        
+        # 寻找最近一个完整被真实 Token 填满的 Block
+        num_full_blocks = seq.num_tokens // self.block_size
+        if num_full_blocks == 0:
+            return
+            
+        block_idx = num_full_blocks - 1
+        if block_idx >= len(seq.block_table):
+            return
+            
+        full_block = self.blocks[seq.block_table[block_idx]]
+        if full_block.hash != -1:
+            return
+            
+        token_ids = seq.block(block_idx)
+        if len(token_ids) != self.block_size:
+            return
+            
+        prefix = self.blocks[seq.block_table[block_idx - 1]].hash if block_idx > 0 else -1
+        h = self.compute_hash(token_ids, prefix)
+        full_block.update(h, token_ids)
+        self.hash_to_block_id[h] = full_block.block_id

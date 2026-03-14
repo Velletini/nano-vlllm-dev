@@ -14,6 +14,7 @@ class Scheduler:
         self.enable_chunked_prefill = config.enable_chunked_prefill
         self.speculative_decoding = config.speculative_model is not None and config.num_speculative_tokens > 0
         self.num_speculative_tokens = config.num_speculative_tokens
+        self.use_async_scheduling = config.use_async_scheduling
         self.block_manager = BlockManager(
             config.num_kvcache_blocks,
             config.kvcache_block_size,
@@ -23,7 +24,6 @@ class Scheduler:
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
-
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -60,17 +60,27 @@ class Scheduler:
         # decode
         while self.running and num_seqs < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
+            
+            can_schedule = True
+            while not self.block_manager.can_append(seq, extra_tokens=1):
+                seq_preempted = self._pop_preempt_candidate()
+                if seq_preempted is None:
+                    self.running.appendleft(seq)
+                    can_schedule = False
                     break
-            else:
-                num_seqs += 1
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
+                self.preempt(seq_preempted)
+                
+            if not can_schedule:
+                # 无法分配资源且无法抢占，立刻中断本轮剩余请求的调度
+                break
+                
+            num_seqs += 1
+            self.block_manager.may_append(seq, extra_tokens=1)
+            scheduled_seqs.append(seq)
+            
+        if not scheduled_seqs:
+            return [], False
+            
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
@@ -101,14 +111,12 @@ class Scheduler:
                 token_budget -= prompt_tokens_left
                 self.running.append(seq)
             else:
-                # Chunk the prompt
                 chunk_size = token_budget
                 seq.status = SequenceStatus.RUNNING
                 scheduled_seqs.append(seq)
                 num_seqs += 1
                 seq.num_tokens_to_process = chunk_size
                 token_budget = 0
-                # temp_waiting.append(seq)
 
         if temp_waiting:
             self.waiting.extendleft(reversed(temp_waiting))
@@ -119,24 +127,35 @@ class Scheduler:
         # decode
         while self.running and token_budget >= 1 and num_seqs < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
+            
+            can_schedule = True
+            while not self.block_manager.can_append(seq, extra_tokens=1):
+                seq_preempted = self._pop_preempt_candidate()
+                if seq_preempted is None:
+                    self.running.appendleft(seq)
+                    can_schedule = False
                     break
-            else:
-                num_seqs += 1
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-                token_budget -= 1
-        assert scheduled_seqs
+                self.preempt(seq_preempted)
+                
+            if not can_schedule:
+                break
+                
+            num_seqs += 1
+            self.block_manager.may_append(seq, extra_tokens=1)
+            scheduled_seqs.append(seq)
+            token_budget -= 1
+            
+        if not scheduled_seqs:
+            return [], False
+            
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
         self.block_manager.deallocate(seq)
+        if self.use_async_scheduling:
+            seq.clear_placeholder_tokens()
         self.waiting.appendleft(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int]) -> list[bool]:
@@ -144,6 +163,10 @@ class Scheduler:
             return (not seq.ignore_eos and seq.last_token == self.eos) or seq.num_completion_tokens == seq.max_tokens
 
         for seq, token_id in zip(seqs, token_ids):
+            # 过滤异步流水线残留的幽灵 Token
+            if seq.is_finished:
+                continue
+                
             if seq.is_speculative:  # Speculative decoding
                 accepted_count = len(seq.pending_accepted_tokens)
                 if accepted_count > 0:
@@ -168,42 +191,65 @@ class Scheduler:
                     to_pop = self.num_speculative_tokens - accepted_count
                     seq.pop_last_n_tokens(to_pop)
                     seq.draft_num_processed_tokens = seq.num_processed_tokens
-                else:  # the last draft token is not processed by draft model
+                else: 
                     seq.draft_num_processed_tokens = seq.num_processed_tokens - 1
                 seq.pending_accepted_tokens.clear()
 
-                # append next token
-                seq.append_token(token_id)
+                if seq.num_placeholder_tokens > 0:
+                    seq.replace_placeholder_tokens([token_id])
+                else:
+                    seq.append_token(token_id)
+                self.block_manager.finalize_block_if_full(seq)
                 if reach_end(seq):
                     seq.status = SequenceStatus.FINISHED
                     self.block_manager.deallocate(seq)
                     if seq in self.running:
                         self.running.remove(seq)
-                # seq.is_speculative = False
             elif seq.num_tokens_to_process is not None:  # Prefill
                 seq.num_processed_tokens += seq.num_tokens_to_process
-                seq.num_tokens_to_process = None  # Reset for next iteration
-                if seq.num_processed_tokens >= seq.num_prompt_tokens:  # Move to decode phase
+                seq.num_tokens_to_process = None 
+                if seq.num_processed_tokens >= seq.num_prompt_tokens:
                     seq.status = SequenceStatus.RUNNING
                     if seq in self.waiting:
                         self.waiting.remove(seq)
                     if seq not in self.running:
                         self.running.append(seq)
 
+                if seq.num_placeholder_tokens > 0:
+                    seq.replace_placeholder_tokens([token_id])
+                else:
                     seq.append_token(token_id)
-                    if reach_end(seq):
-                        seq.status = SequenceStatus.FINISHED
-                        self.block_manager.deallocate(seq)
-                        self.running.remove(seq)
-                else:  # Still in prefill phase
-                    seq.status = SequenceStatus.WAITING
-                    if seq in self.running:
-                        self.running.remove(seq)
-                    if seq not in self.waiting:
-                        self.waiting.append(seq)
-            else:  # Naive decoding
-                seq.append_token(token_id)
+                self.block_manager.finalize_block_if_full(seq)
                 if reach_end(seq):
                     seq.status = SequenceStatus.FINISHED
                     self.block_manager.deallocate(seq)
-                    self.running.remove(seq)
+                    if seq in self.running:
+                        self.running.remove(seq)
+            else:  # Naive decoding
+                if seq.num_placeholder_tokens > 0:
+                    seq.replace_placeholder_tokens([token_id])
+                else:
+                    seq.append_token(token_id)
+                self.block_manager.finalize_block_if_full(seq)
+                if reach_end(seq):
+                    seq.status = SequenceStatus.FINISHED
+                    self.block_manager.deallocate(seq)
+                    if seq in self.running:
+                        self.running.remove(seq)
+
+    def _pop_preempt_candidate(self) -> Sequence | None:
+        if not self.running:
+            return None
+        if not self.use_async_scheduling:
+            return self.running.pop()
+        skipped: list[Sequence] = []
+        candidate: Sequence | None = None
+        while self.running:
+            seq = self.running.pop()
+            if seq.num_placeholder_tokens == 0:
+                candidate = seq
+                break
+            skipped.append(seq)
+        for seq in reversed(skipped):
+            self.running.append(seq)
+        return candidate

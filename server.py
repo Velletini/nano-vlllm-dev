@@ -198,6 +198,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--speculative-model", type=str, default=None)
     parser.add_argument("--num-speculative-tokens", type=int, default=0)
+    parser.add_argument("--use-async-scheduling", action="store_true")
 
     return parser.parse_args()
 
@@ -211,6 +212,7 @@ def main() -> None:
         "max_model_len": args.max_model_len,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "enforce_eager": args.enforce_eager,
+        "use_async_scheduling": args.use_async_scheduling,
     }
     if args.speculative_model:
         engine_kwargs["speculative_model"] = args.speculative_model

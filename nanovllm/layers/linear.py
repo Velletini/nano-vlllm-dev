@@ -147,10 +147,12 @@ class RowParallelLinear(LinearBase):
         input_size: int,
         output_size: int,
         bias: bool = False,
+        reduce_results: bool = True,  # 新增: 允许延迟 All-Reduce
     ):
         super().__init__(input_size, output_size, 1)
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
+        self.reduce_results = reduce_results  # 记录开关状态
 
         self.weight = nn.Parameter(torch.empty(self.output_size, self.input_size_per_partition))
         self.weight.weight_loader = self.weight_loader
@@ -169,6 +171,7 @@ class RowParallelLinear(LinearBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = F.linear(x, self.weight, self.bias if self.tp_rank == 0 else None)
-        if self.tp_size > 1:
+        # 修改: 只有在 tp_size > 1 且 reduce_results 为 True 时才聚合
+        if self.tp_size > 1 and self.reduce_results:
             dist.all_reduce(y)
         return y

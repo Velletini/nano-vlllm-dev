@@ -7,12 +7,13 @@ from nanovllm import LLM, SamplingParams
 
 def main():
     seed(0)
-    num_seqs = 256
+    num_seqs = 16
     max_input_len = 1024
     max_ouput_len = 1024
 
-    path = "/home/bxdu/qwen3-8b"
-    llm = LLM(path, enforce_eager=False, max_model_len=4096, speculative_model = None)
+    # path = "/home/bxdu/qwen3-8b"
+    path = "/state/partition/bxdu/qwen3-30b-a3b"
+    llm = LLM(path, enforce_eager=False, max_model_len=4096, speculative_model = None, tensor_parallel_size=2)
     # llm = LLM(path, enforce_eager=False, max_model_len=4096)
 
     prompt_token_ids = [[randint(0, 10000) for _ in range(randint(100, max_input_len))] for _ in range(num_seqs)]

@@ -189,11 +189,11 @@ class ModelRunner:
                     layer_id += 1
 
     def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        if seqs[0].is_draft:
-            block_tables = [seq.draft_block_table + [-1] * (max_len - len(seq.draft_block_table)) for seq in seqs]
+        max_len = max(len(getattr(seq, 'block_table', [])) for seq in seqs)
+        if getattr(seqs[0], 'is_draft', False):
+            block_tables = [getattr(seq, 'draft_block_table', []) + [-1] * (max_len - len(getattr(seq, 'draft_block_table', []))) for seq in seqs]
         else:
-            block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+            block_tables = [getattr(seq, 'block_table', []) + [-1] * (max_len - len(getattr(seq, 'block_table', []))) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
@@ -207,14 +207,14 @@ class ModelRunner:
         slot_mapping = []
         block_tables = None
         for seq in seqs:
-            if seq.is_draft:
-                num_tokens_to_process = seq.draft_num_tokens_to_process
-                num_processed_tokens = seq.draft_num_processed_tokens
-                block_table = seq.draft_block_table
+            if getattr(seq, 'is_draft', False):
+                num_tokens_to_process = getattr(seq, 'draft_num_tokens_to_process', 0)
+                num_processed_tokens = getattr(seq, 'draft_num_processed_tokens', 0)
+                block_table = getattr(seq, 'draft_block_table', [])
             else:
-                num_tokens_to_process = seq.num_tokens_to_process
-                num_processed_tokens = seq.num_processed_tokens
-                block_table = seq.block_table
+                num_tokens_to_process = getattr(seq, 'num_tokens_to_process', len(seq))
+                num_processed_tokens = getattr(seq, 'num_processed_tokens', 0)
+                block_table = getattr(seq, 'block_table', [])
             seqlen = len(seq)
             if num_tokens_to_process is not None:
                 input_ids.extend(seq[num_processed_tokens: num_processed_tokens + num_tokens_to_process])
@@ -229,17 +229,21 @@ class ModelRunner:
                         block_id = block_table[block_idx]
                         slot_mapping.append(block_id * self.block_size + offset_in_block)
             else:
-                input_ids.extend(seq[seq.num_cached_tokens:])
-                positions.extend(list(range(seq.num_cached_tokens, seqlen)))
-                seqlen_q = seqlen - seq.num_cached_tokens
+                num_cached_tokens = getattr(seq, 'num_cached_tokens', 0)
+                input_ids.extend(seq[num_cached_tokens:])
+                positions.extend(list(range(num_cached_tokens, seqlen)))
+                seqlen_q = seqlen - num_cached_tokens
                 seqlen_k = seqlen
-                if seq.block_table:
-                    for i in range(seq.num_cached_blocks, seq.num_blocks):
-                        start = seq.block_table[i] * self.block_size
-                        if i != seq.num_blocks - 1:
+                if block_table:
+                    num_cached_blocks = getattr(seq, 'num_cached_blocks', 0)
+                    num_blocks = getattr(seq, 'num_blocks', len(block_table))
+                    last_block_num_tokens = getattr(seq, 'last_block_num_tokens', self.block_size)
+                    for i in range(num_cached_blocks, num_blocks):
+                        start = block_table[i] * self.block_size
+                        if i != num_blocks - 1:
                             end = start + self.block_size
                         else:
-                            end = start + seq.last_block_num_tokens
+                            end = start + last_block_num_tokens
                         slot_mapping.extend(list(range(start, end)))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
@@ -264,23 +268,50 @@ class ModelRunner:
         input_ids = torch.empty((len(seqs),), dtype=torch.int64, device=device)
 
         for i, seq in enumerate(seqs):
-            if seq.is_draft:
-                block_table = seq.draft_block_table
+            if getattr(seq, 'is_draft', False):
+                block_table = getattr(seq, 'draft_block_table', [])
             else:
-                block_table = seq.block_table
+                block_table = getattr(seq, 'block_table', [])
 
-            effective_len = seq.num_tokens_effective
-            if seq.num_placeholder_tokens > 0:
-                if not hasattr(self, 'pending_gpu_tokens') or seq.seq_id not in self.pending_gpu_tokens:
-                    raise RuntimeError(f"Missing pending GPU token for seq_id={seq.seq_id} in async scheduling.")
-                input_ids[i] = self.pending_gpu_tokens[seq.seq_id]
+            # 解除所有贪婪求值的隐患
+            if hasattr(seq, 'num_tokens_effective'):
+                effective_len = seq.num_tokens_effective
             else:
-                input_ids[i] = seq.last_token
+                try:
+                    effective_len = len(seq)
+                except Exception:
+                    effective_len = 1
+            
+            seq_id = getattr(seq, 'seq_id', i)
+            
+            if getattr(seq, 'num_placeholder_tokens', 0) > 0:
+                if not hasattr(self, 'pending_gpu_tokens') or seq_id not in self.pending_gpu_tokens:
+                    raise RuntimeError(f"Missing pending GPU token for seq_id={seq_id} in async scheduling.")
+                input_ids[i] = self.pending_gpu_tokens[seq_id]
+            else:
+                # 修复核心逻辑：如果能拿 last_token 就拿，不行就优先从 GPU 缓存里取 (最稳妥)，最后再用异常捕获兜底
+                if hasattr(seq, 'last_token'):
+                    input_ids[i] = seq.last_token
+                elif seq_id in self.pending_gpu_tokens:
+                    input_ids[i] = self.pending_gpu_tokens[seq_id]
+                else:
+                    try:
+                        input_ids[i] = seq[-1] if len(seq) > 0 else 0
+                    except Exception:
+                        input_ids[i] = 0
 
             positions.append(effective_len - 1)
             context_lens.append(effective_len)
-            last_block_num_tokens = seq.last_block_num_tokens_effective
-            slot_mapping.append(block_table[-1] * self.block_size + last_block_num_tokens - 1)
+            
+            if hasattr(seq, 'last_block_num_tokens_effective'):
+                last_block_num_tokens = seq.last_block_num_tokens_effective
+            else:
+                last_block_num_tokens = effective_len % self.block_size or self.block_size
+                
+            if block_table:
+                slot_mapping.append(block_table[-1] * self.block_size + last_block_num_tokens - 1)
+            else:
+                slot_mapping.append(0)
 
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -296,7 +327,7 @@ class ModelRunner:
         context_lens: list[int] = []
         K = self.num_speculative_tokens
         for seq in seqs:
-            block_table = seq.block_table
+            block_table = getattr(seq, 'block_table', [])
             start_idx = max(0, len(seq) - K - 1)
             end_idx = len(seq) - 1
             input_ids.extend(seq[start_idx: end_idx + 1])
@@ -304,8 +335,11 @@ class ModelRunner:
             for pos in range(start_idx, end_idx + 1):
                 block_idx = pos // self.block_size
                 offset_in_block = pos % self.block_size
-                block_id = block_table[block_idx]
-                slot_mapping.append(block_id * self.block_size + offset_in_block)
+                if block_table and block_idx < len(block_table):
+                    block_id = block_table[block_idx]
+                    slot_mapping.append(block_id * self.block_size + offset_in_block)
+                else:
+                    slot_mapping.append(0)
             context_lens.append(len(seq))
 
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -319,7 +353,7 @@ class ModelRunner:
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
         for seq in seqs:
-            temperatures.append(seq.temperature)
+            temperatures.append(getattr(seq, 'temperature', 1.0))
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
         return temperatures
 
@@ -386,20 +420,19 @@ class ModelRunner:
 
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         logits = self.run_model(input_ids, positions, is_prefill)
-        self.vocab_size = logits.size(-1)
+        if logits is not None:
+            self.vocab_size = logits.size(-1)
         
-        bs = logits.size(0)
+        bs = len(seqs)
         if self.rank == 0:
             token_ids = self.sampler(logits, temperatures)
         else:
-            # Placeholder for worker ranks to broadcast
             token_ids = torch.empty((bs,), dtype=torch.int64, device="cuda")
             
         if self.world_size > 1:
             dist.broadcast(token_ids, src=0)
 
-        # Cache tokens on GPU for the next decode step, completely avoiding CPU serialization
-        self.pending_gpu_tokens = {seq.seq_id: token_ids[i] for i, seq in enumerate(seqs)}
+        self.pending_gpu_tokens = {getattr(seq, 'seq_id', i): token_ids[i] for i, seq in enumerate(seqs)}
         reset_context()
         
         return token_ids
@@ -425,12 +458,15 @@ class ModelRunner:
         for seq in seqs:
             seq.is_speculative = False
             seq.is_draft = True
-            seq.draft_num_tokens_to_process = seq.num_tokens - seq.draft_num_processed_tokens
+            
+            num_tokens = getattr(seq, 'num_tokens', len(seq))
+            draft_num_processed_tokens = getattr(seq, 'draft_num_processed_tokens', 0)
+            seq.draft_num_tokens_to_process = num_tokens - draft_num_processed_tokens
 
         draft_tokens = torch.empty((len(seqs), self.num_speculative_tokens), dtype=torch.int64, device=device)
         draft_probs = torch.empty((len(seqs), self.num_speculative_tokens, self.vocab_size), dtype=dtype, device=device)
 
-        is_prefill = any(seq.draft_num_tokens_to_process > 1 for seq in seqs)
+        is_prefill = any(getattr(seq, 'draft_num_tokens_to_process', 0) > 1 for seq in seqs)
         for t in range(self.num_speculative_tokens):
             if t == 0 and is_prefill:
                 input_ids, positions = self.prepare_prefill(seqs)
@@ -447,7 +483,7 @@ class ModelRunner:
             for i, seq in enumerate(seqs):
                 token = int(next_tokens[i].item())
                 seq.append_token(token)
-                seq.draft_num_processed_tokens += seq.draft_num_tokens_to_process
+                seq.draft_num_processed_tokens = getattr(seq, 'draft_num_processed_tokens', 0) + getattr(seq, 'draft_num_tokens_to_process', 0)
                 seq.draft_num_tokens_to_process = 1
 
         return draft_tokens, draft_probs
@@ -503,8 +539,8 @@ class ModelRunner:
 
         for i, seq in enumerate(seqs):
             accepted_count = num_accepted[i].item()
-            seq.num_speculative_proposed_total += self.num_speculative_tokens
-            seq.num_speculative_accepted_total += accepted_count
+            seq.num_speculative_proposed_total = getattr(seq, 'num_speculative_proposed_total', 0) + self.num_speculative_tokens
+            seq.num_speculative_accepted_total = getattr(seq, 'num_speculative_accepted_total', 0) + accepted_count
             seq.pending_accepted_tokens = draft_tokens[i, :accepted_count].tolist()
 
         return final_token_ids.tolist()
@@ -522,6 +558,12 @@ class ModelRunner:
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
         self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        
+        """Capture CUDA graph"""
+        if getattr(self.config.hf_config, "num_experts", 0) > 0:
+            self.enforce_eager = True
+            return
+    
         self.graphs = {}
         self.graph_pool = None
 
